@@ -1,202 +1,198 @@
-"""Build a MIRROR daily clip (1080x1920, ~20s) from the /daily.json brief.
+"""Build a MIRROR daily clip (1080x1920, 30 fps, 18s, one question) from the /daily.json brief.
 
-usage: python3 make_clip.py brief.json OUTDIR   -> OUTDIR/MIRROR_<date>.mp4
-Needs: ffmpeg, Pillow, numpy, and the Silkscreen + Poppins TTF fonts (paths below).
+usage: python3 make_clip.py brief.json OUTDIR             -> OUTDIR/MIRROR_<date>.mp4
+       python3 make_clip.py brief.json OUTDIR --preview   -> a few full-size PNG frames only
+       python3 make_clip.py brief.json --pick             -> print which question would be used
+Picks the most split question (smallest 1st/2nd gap) among those with 10+ votes.
+--pick needs only number, totalVotes, forming and each choice's percent/won (no question text).
+Needs: ffmpeg, Pillow, numpy, fontTools (optional), and the Silkscreen + Poppins TTF fonts.
 """
-import os, sys, json, subprocess, wave, math, random
+import os, sys, json, subprocess, wave, random
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageChops
+from PIL import Image, ImageDraw, ImageFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 W, H, FPS = 1080, 1920, 30
 BG, CREAM, LIME = (17, 17, 17), (240, 236, 225), (212, 255, 58)
-PINK = (255, 92, 172)
-DIM, CARD = (120, 118, 110), (30, 30, 28)
+DIM, CARD, EDGE = (120, 118, 110), (30, 30, 28), (60, 60, 56)
 PIX = os.path.join(HERE, "Silkscreen-700.ttf")
 POP = os.environ.get("POPPINS", "/usr/share/fonts/truetype/google-fonts/Poppins-Bold.ttf")
 if not os.path.exists(POP):
     POP = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 POPM = POP.replace("Bold", "Medium") if "Poppins" in POP else POP
-RANK = {"INSANE": 4, "HOT": 3, "WARM": 2, "OBVIOUS": 1}
 
-brief = json.load(open(sys.argv[1]))
-OUT = os.path.abspath(sys.argv[2])
-os.makedirs(OUT, exist_ok=True)
+# Phone safe area: app buttons sit on the right and captions cover the bottom.
+X0, X1 = 80, 960
+CX = (X0 + X1) // 2
+CARD_Y, CARD_H, CARD_STEP = 870, 150, 163
+MIN_VOTES = 10
+HOOK, THINK, REVEAL, TWIST, TOTAL = 0.0, 2.0, 9.0, 14.0, 18.0
+FLASH = REVEAL + 1.2
+SR = 44100
+
 
 def pick(b):
-    qs = [q for q in b["questions"] if q.get("difficulty") and not q.get("forming") and q["totalVotes"] > 0]
+    """Most split question: smallest gap between 1st and 2nd; ties go to more votes."""
+    qs = [q for q in b["questions"] if q.get("totalVotes", 0) >= MIN_VOTES and not q.get("forming")]
+    if not qs:
+        raise SystemExit("no question has %d+ votes" % MIN_VOTES)
     def key(q):
-        p = sorted([c["percent"] for c in q["choices"]], reverse=True)
-        return (RANK.get(q["difficulty"], 0), -(p[0] - p[1]), -q["number"] if not q["isFinal"] else 0)
-    return max(qs, key=key)
+        p = sorted((c["percent"] for c in q["choices"]), reverse=True)
+        return (p[0] - p[1], -q["totalVotes"], q["number"])
+    return min(qs, key=key)
 
-Q = pick(brief)
-CH = Q["choices"]
-PCT = [c["percent"] for c in CH]
-WIN = [i for i, c in enumerate(CH) if c["won"]]
-SCALE = max(40, int(-(-max(PCT) // 10) * 10))
+
+def clean(s):
+    for a, b in (("\u2019", "'"), ("\u2018", "'"), ("\u201c", '"'), ("\u201d", '"'),
+                 ("\u2014", " - "), ("\u2013", "-"), ("\u2026", "...")):
+        s = s.replace(a, b)
+    return " ".join(s.split())
+
 
 def F(sz, kind="pop"):
     return ImageFont.truetype({"pop": POP, "popm": POPM, "pix": PIX}[kind], sz)
 
+
 def ease(x):
     x = max(0, min(1, x)); return 1 - (1 - x) ** 3
 
-def tc(d, y, s, f, fill, sp=0, cx=W // 2):
-    if sp:
-        ws = [d.textlength(c, font=f) for c in s]
-        x = cx - (sum(ws) + sp * (len(s) - 1)) / 2
-        for c, w in zip(s, ws):
-            d.text((x, y), c, font=f, fill=fill); x += w + sp
-    else:
-        d.text((cx - d.textlength(s, font=f) / 2, y), s, font=f, fill=fill)
+
+def tc(d, y, s, f, fill):
+    d.text((CX - d.textlength(s, font=f) / 2, y), s, font=f, fill=fill)
+
 
 def wrap(d, s, f, maxw):
     out, cur = [], ""
     for w in s.split():
         t = (cur + " " + w).strip()
-        if d.textlength(t, font=f) <= maxw: cur = t
+        if not cur or d.textlength(t, font=f) <= maxw: cur = t
         else: out.append(cur); cur = w
     return out + [cur]
 
-def fit(d, s, kind, size, maxw):
-    while size > 24 and d.textlength(s, font=F(size, kind)) > maxw: size -= 2
-    return F(size, kind)
 
-def base():
-    im = Image.new("RGB", (W, H), BG); d = ImageDraw.Draw(im)
-    for gx in range(60, W, 120):
-        for gy in range(60, H, 120): d.rectangle([gx, gy, gx + 4, gy + 4], fill=(26, 26, 24))
-    return im, d
+def block(d, s, kind, size, minsize, maxw, maxh, lead):
+    """Largest font at which s wraps inside maxw x maxh. Fails rather than cutting text off."""
+    while size >= minsize:
+        f = F(size, kind); lines = wrap(d, s, f, maxw); lh = int(size * lead)
+        if len(lines) * lh <= maxh and all(d.textlength(l, font=f) <= maxw for l in lines):
+            return f, lines, lh
+        size -= 2
+    raise SystemExit("text does not fit on screen: " + s)
 
-def logo(d, y): tc(d, y, "MIRROR", F(92, "pix"), CREAM, sp=10)
 
-def pct_draw(d, x_right, y, p, size, fill, center=False):
-    nf, pf = F(size, "pix"), F(int(size * 0.8), "pop")
-    dig = str(p); wd, wp = d.textlength(dig, font=nf), d.textlength("%", font=pf)
-    x = (W // 2 - (wd + wp + 8) / 2) if center else (x_right - (wd + wp + 8))
-    d.text((x, y), dig, font=nf, fill=fill)
-    d.text((x + wd + 8, y + size * 0.1), "%", font=pf, fill=fill)
+def pix_or_pop(s):
+    try:
+        from fontTools.ttLib import TTFont
+        cmap = TTFont(PIX).getBestCmap()
+        return "pix" if all(ord(c) in cmap for c in s) else "pop"
+    except ImportError:
+        return "pix" if s.isascii() else "pop"
 
-def card(d, i, y, reveal=0.0, hl=False, dim=False):
-    x0, x1, h = 80, W - 80, 170
-    d.rectangle([x0, y, x1, y + h], fill=CARD, outline=LIME if hl else (60, 60, 56), width=4 if hl else 3)
-    col = DIM if dim else CREAM
-    if reveal > 0:
-        fw = int(((x1 - x0 - 16) * PCT[i] / SCALE * reveal) // 24) * 24
-        if fw > 0: d.rectangle([x0 + 8, y + h - 34, x0 + 8 + fw - 4, y + h - 12], fill=LIME if hl else (90, 88, 80))
-    d.text((x0 + 34, y + 30), "ABCD"[i], font=F(62, "pix"), fill=LIME if hl else col)
-    txt = CH[i]["text"]
-    d.text((x0 + 125, y + 40), txt, font=fit(d, txt, "popm", 44, x1 - x0 - 125 - 200), fill=col)
-    if reveal > 0:
-        pct_draw(d, x1 - 30, y + 34, int(round(PCT[i] * reveal)), 58, LIME if hl else col)
 
-def s_hook(t):
-    im, d = base(); logo(d, 190)
-    off = int((1 - ease(t / 0.25)) * 50)
-    tc(d, 600 + off, f"{Q['totalVotes']} PEOPLE", F(130), CREAM)
-    tc(d, 750 + off, "ANSWERED THIS.", fit(d, "ANSWERED THIS.", "pop", 112, W - 200), CREAM)
-    tc(d, 960, "CAN YOU GUESS", F(74, "popm"), CREAM)
-    tc(d, 1050, "WHAT MOST PICKED?", F(92), LIME)
-    tc(d, 1250, f"{Q['difficulty']} QUESTION", F(46, "pix"), PINK, sp=6)
-    return im
+class Clip:
+    def __init__(self, brief):
+        self.brief = brief
+        self.q = pick(brief)
+        self.question = clean(self.q["question"])
+        self.choices = self.q["choices"]
+        self.texts = [clean(c["text"]) for c in self.choices]
+        self.pct = [c["percent"] for c in self.choices]
+        self.win = [i for i, c in enumerate(self.choices) if c["won"]]
+        if not self.win:
+            raise SystemExit("picked question has no winner")
+        self.scale = max(40, int(-(-max(self.pct) // 10) * 10))
+        self.bg = Image.new("RGB", (W, H), BG)
+        d = ImageDraw.Draw(self.bg)
+        for gx in range(60, W, 120):
+            for gy in range(60, H, 120): d.rectangle([gx, gy, gx + 4, gy + 4], fill=(26, 26, 24))
 
-def s_question(t):
-    im, d = base(); logo(d, 190)
-    tc(d, 340, "QUESTION", F(40, "pix"), DIM, sp=8)
-    y = 420
-    for ln in wrap(d, Q["question"], F(58), W - 180):
-        tc(d, y, ln, F(58), CREAM); y += 78
-    tc(d, y + 20, "Pick what MOST people choose.", F(38, "popm"), LIME)
-    for i in range(4):
-        a = ease((t - 0.2 - i * 0.15) / 0.3)
-        if a > 0: card(d, i, 800 + i * 200 + int((1 - a) * 40))
-    return im
+    # ---------- drawing ----------
+    def question_text(self, d):
+        f, lines, lh = block(d, self.question, pix_or_pop(self.question), 84, 40, X1 - X0, 460, 1.3)
+        y = 220 + (460 - len(lines) * lh) // 2
+        for ln in lines:
+            tc(d, y, ln, f, CREAM); y += lh
 
-def s_count(t):
-    im, d = base(); logo(d, 190)
-    tc(d, 340, "COMMENT YOUR GUESS", F(44, "pix"), LIME, sp=6)
-    for i in range(4): card(d, i, 560 + i * 200)
-    n = 4 - int(t); fr = t - int(t)
-    tc(d, 1390, str(max(n, 1)), F(int(250 + 70 * (1 - ease(fr * 3))), "pix"), LIME if n > 1 else PINK)
-    return im
+    def card(self, d, i, reveal=0.0, state="idle"):
+        """state: idle | win (outline) | flash (solid lime) | lose"""
+        y = CARD_Y + i * CARD_STEP
+        solid = state == "flash"
+        fill = LIME if solid else CARD
+        edge = LIME if state in ("win", "flash") else EDGE
+        col = BG if solid else DIM if state == "lose" else CREAM
+        acc = BG if solid else LIME if state == "win" else col
+        d.rectangle([X0, y, X1, y + CARD_H], fill=fill, outline=edge, width=6 if state == "win" else 3)
+        if reveal > 0:
+            fw = int((X1 - X0 - 16) * self.pct[i] / self.scale * reveal)
+            if fw > 0:
+                bar = BG if solid else LIME if state == "win" else (90, 88, 80)
+                d.rectangle([X0 + 8, y + CARD_H - 24, X0 + 8 + fw, y + CARD_H - 10], fill=bar)
+        d.text((X0 + 30, y + 38), "ABCD"[i], font=F(58, "pix"), fill=acc)
+        f, lines, lh = block(d, self.texts[i], "popm", 44, 30, X1 - X0 - 120 - 200, 112, 1.2)
+        ty = y + (CARD_H - 20 - len(lines) * lh) // 2 + 4
+        for ln in lines:
+            d.text((X0 + 112, ty), ln, font=f, fill=col); ty += lh
+        if reveal > 0:
+            s = "%d%%" % int(round(self.pct[i] * reveal)); nf = F(50, "pop")
+            d.text((X1 - 26 - d.textlength(s, font=nf), y + 34), s, font=nf, fill=acc)
 
-def confetti(d, tt):
-    rnd = random.Random(7)
-    for i in range(80):
-        x0, vy, sz = rnd.random() * W, 260 + rnd.random() * 520, rnd.choice([12, 16, 20])
-        col = rnd.choice([LIME, CREAM, PINK, LIME])
-        x = x0 + math.sin(tt * 4 + i) * 28; y = 520 + vy * tt * 0.9
-        if 540 < y < H - 330: d.rectangle([x, y, x + sz, y + sz], fill=col)
-
-def s_reveal(t):
-    im, d = base(); logo(d, 190)
-    tc(d, 340, "THE CROWD SAID", F(44, "pix"), DIM, sp=8)
-    r, done = ease(t / 2.0), t > 2.2
-    if done: confetti(d, t - 2.2)          # behind the cards so it never hides text
-    for i in range(4):
-        hl = done and i in WIN
-        card(d, i, 560 + i * 200, reveal=r, hl=hl, dim=(done and not hl))
-    if done:
-        if len(WIN) > 1:
-            tc(d, 1380, "TIE", F(170, "pix"), LIME)
-            if t > 3.2: tc(d, 1570, f"Two answers. {PCT[WIN[0]]}% each.", F(52, "popm"), CREAM)
+    def frame(self, t):
+        im = self.bg.copy(); d = ImageDraw.Draw(im)
+        d.rectangle([X0, 170, X1, 178], fill=(46, 46, 42))
+        d.rectangle([X0, 170, X0 + (X1 - X0) * min(1, t / TOTAL), 178], fill=LIME)
+        if t >= TWIST:
+            self.twist(d, t - TWIST)
+            return im
+        self.question_text(d)
+        if t < THINK:
+            tc(d, 700, "Most people pick the same one.", F(48, "popm"), CREAM)
+            tc(d, 764, "Which?", F(60), LIME)
+            for i in range(4): self.card(d, i)
+        elif t < REVEAL:
+            left = int(REVEAL - t - 1e-6) + 1
+            k = 1 - ease((t % 1.0) * 3)
+            size = int(110 + 24 * k)
+            tc(d, 690 + (134 - size) // 2, str(left), F(size, "pix"), LIME)
+            d.rectangle([CX - 200, 836, CX + 200, 846], fill=(46, 46, 42))
+            frac = (REVEAL - t) / (REVEAL - THINK)
+            d.rectangle([CX - 200, 836, CX - 200 + 400 * frac, 846], fill=LIME)
+            for i in range(4): self.card(d, i)
         else:
-            pct_draw(d, 0, 1380, PCT[WIN[0]], 170, LIME, center=True)
-            if t > 3.2:
-                wt = CH[WIN[0]]["text"]
-                tc(d, 1580, wt, fit(d, wt, "popm", 52, W - 200), CREAM)
-        if t < 2.55:  # screen shake on the reveal
-            k = 1 - (t - 2.2) / 0.35; dx = int(16 * math.sin(t * 90) * k); dy = int(12 * math.cos(t * 70) * k)
-            im = ImageChops.offset(im, dx, dy)
-    return im
-
-def s_cta(t):
-    im, d = base(); logo(d, 300)
-    pop = 1 + 0.06 * math.sin(t * 8)
-    tc(d, 560, "DROP A W", F(int(150 * pop)), LIME)
-    tc(d, 740, "IF YOU GOT IT", F(96), CREAM)
-    tc(d, 960, "New questions every day", F(52, "popm"), CREAM)
-    d.rectangle([140, 1090, W - 140, 1260], fill=LIME)
-    tc(d, 1130, "mirror.vednt.com", F(78), BG)
-    tc(d, 1330, "Follow for tomorrow's", F(46, "popm"), PINK)
-    return im
-
-SCENES = [("hook", s_hook, 2.5), ("question", s_question, 7.0), ("count", s_count, 4.0),
-          ("reveal", s_reveal, 5.5), ("cta", s_cta, 3.5)]
-STARTS = {}
-_t = 0.0
-for _n, _f, _d in SCENES:
-    STARTS[_n] = _t; _t += _d
-TOTAL = _t
-
-def with_progress(fn, t0):
-    def g(t):
-        im = fn(t); d = ImageDraw.Draw(im)
-        d.rectangle([80, 150, W - 80, 158], fill=(46, 46, 42))
-        d.rectangle([80, 150, 80 + (W - 160) * min(1, (t0 + t) / TOTAL), 158], fill=LIME)
+            r, done = ease((t - REVEAL) / (FLASH - REVEAL)), t >= FLASH
+            tc(d, 750, "THE CROWD SAID", F(50, "pix"), LIME)
+            on = done and (t - FLASH < 1.5) and int((t - FLASH) / 0.25) % 2 == 0
+            for i in range(4):
+                state = "idle" if not done else ("flash" if on else "win") if i in self.win else "lose"
+                self.card(d, i, reveal=r, state=state)
         return im
-    return g
 
-def render(name, fn, dur):
-    fn = with_progress(fn, STARTS[name])
-    final, tmp = f"{OUT}/{name}.mp4", f"{OUT}/{name}.tmp.mp4"
-    p = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
-        "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-", "-c:v", "libx264", "-crf", "18", "-preset", "veryfast",
-        "-pix_fmt", "yuv420p", tmp], stdin=subprocess.PIPE)
-    for k in range(int(round(dur * FPS))): p.stdin.write(fn(k / FPS).tobytes())
-    p.stdin.close()
-    if p.wait() != 0: raise SystemExit("ffmpeg failed: " + name)
-    os.replace(tmp, final)
+    def stat(self):
+        """(big line, line under it, extra line) built only from this question's real numbers."""
+        p = self.pct[self.win[0]]
+        if len(self.win) > 1:
+            return "TIE", "%d answers at %d%% each" % (len(self.win), p), "The crowd could not decide."
+        votes = sorted((round(x * self.q["totalVotes"] / 100) for x in self.pct), reverse=True)
+        margin = votes[0] - votes[1]
+        extra = "It won by just %d vote%s." % (margin, "" if margin == 1 else "s") if 0 < margin <= 2 else ""
+        return "%d%%" % p, "GOT THIS RIGHT", extra
 
-SR = 44100
+    def twist(self, d, t):
+        big, under, extra = self.stat()
+        off = int((1 - ease(t / 0.3)) * 40)
+        if big != "TIE" and self.pct[self.win[0]] < 60:
+            tc(d, 360 + off, "ONLY", F(100, "pix"), CREAM)
+        tc(d, 490 + off, big, F(250, "pop"), LIME)
+        f, lines, lh = block(d, under, "pop", 80, 40, X1 - X0, 120, 1.2)
+        tc(d, 820 + off, lines[0], f, CREAM)
+        if extra:
+            tc(d, 950 + off, extra, F(50, "popm"), CREAM)
+        if t >= 0.8:
+            d.rectangle([X0, 1100, X1, 1450], fill=LIME)
+            tc(d, 1140, "Play today's 7 at", F(64, "pop"), BG)
+            f, lines, _ = block(d, "mirror.vednt.com", "pop", 90, 50, X1 - X0 - 60, 130, 1.2)
+            tc(d, 1280, lines[0], f, BG)
 
-def _note(f, n, kind="sq", duty=0.5):
-    t = np.arange(n) / SR
-    ph = (t * f) % 1.0
-    return np.where(ph < duty, 1.0, -1.0) if kind == "sq" else np.sin(2 * np.pi * f * t)
-
-def music(total):
+def music(brief, total):
     """Original royalty-free lofi loop: warm electric-piano 7th chords, swung brushed hats, vinyl crackle. 76 BPM."""
     n_tot = int(SR * total); m = np.zeros(n_tot)
     import zlib
@@ -238,32 +234,51 @@ def music(total):
     m *= np.minimum(1.0, np.arange(n_tot) / SR / 0.8)
     return m / max(1e-6, np.abs(m).max()) * 0.35
 
-def sfx(path):
+
+def audio(brief, path):
     a = np.zeros(int(SR * TOTAL))
-    def blip(t0, f, dur=0.12, vol=0.30, decay=18):
+    def tone(t0, f, dur, vol, decay):
         n = int(SR * dur); t = np.arange(n) / SR
-        w = np.sin(2 * np.pi * f * t) * np.exp(-decay * t) * vol * 0.6
+        w = np.sin(2 * np.pi * f * t) * np.exp(-decay * t) * np.minimum(1, t / 0.004) * vol
         i = int(SR * t0); a[i:i + n] += w[:len(a) - i]
-    blip(0, 330, .2); blip(STARTS["question"], 520, .1)
-    for k in range(4): blip(STARTS["count"] + k, 784 if k < 3 else 1175, .14)
-    r = STARTS["reveal"]
-    for k, f in enumerate([440, 554, 659, 880]): blip(r + k * .5, f, .14)
-    blip(r + 2.2, 1047, .3, .36, 8); blip(r + 2.2, 1319, .3, .26, 8)
-    blip(STARTS["cta"], 660, .14); blip(STARTS["cta"] + .25, 880, .28)
-    mix = music(TOTAL) + a * 0.45
+    for k in range(int(REVEAL - THINK)):                       # quiet clock ticks
+        tone(THINK + k, 1900 if k % 2 == 0 else 1500, 0.05, 0.11, 90)
+    for j, f in enumerate((659, 880, 1319)):                   # soft reveal chime
+        tone(FLASH + j * 0.07, f, 0.9, 0.12, 4.5)
+    tone(TWIST, 523, 0.5, 0.09, 7)
+    mix = music(brief, TOTAL) + a * 0.7
     mix = mix / max(1.0, np.abs(mix).max() / 0.92)
     with wave.open(path, "wb") as w:
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(SR)
         w.writeframes((np.clip(mix, -1, 1) * 32767).astype(np.int16).tobytes())
 
+
+def main():
+    args = [x for x in sys.argv[1:] if not x.startswith("--")]
+    brief = json.load(open(args[0]))
+    if "--pick" in sys.argv:
+        print("picked Q%d" % pick(brief)["number"]); return
+    out = os.path.abspath(args[1]); os.makedirs(out, exist_ok=True)
+    clip = Clip(brief)
+    if "--preview" in sys.argv:
+        for t in (0.5, 5.2, 9.6, 12.5, 16.0):
+            clip.frame(t).save("%s/preview_%04.1f.png" % (out, t))
+        print("preview frames for Q%d written to %s" % (clip.q["number"], out)); return
+    wav, final = out + "/audio.wav", "%s/MIRROR_%s.mp4" % (out, brief["date"])
+    audio(brief, wav)
+    tmp = final + ".tmp.mp4"
+    p = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+        "-s", "%dx%d" % (W, H), "-r", str(FPS), "-i", "-", "-i", wav, "-map", "0:v", "-map", "1:a",
+        "-c:v", "libx264", "-crf", "18", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+        "-af", "highpass=f=120,lowpass=f=4500,loudnorm=I=-22:TP=-2:LRA=9", "-ar", "44100",
+        "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", "-shortest", tmp], stdin=subprocess.PIPE)
+    for k in range(int(round(TOTAL * FPS))):
+        p.stdin.write(clip.frame(k / FPS).tobytes())
+    p.stdin.close()
+    if p.wait() != 0: raise SystemExit("ffmpeg failed")
+    os.replace(tmp, final)
+    print("picked Q%d (%d votes) -> %s" % (clip.q["number"], clip.q["totalVotes"], final))
+
+
 if __name__ == "__main__":
-    for name, fn, dur in SCENES: render(name, fn, dur)
-    lst = f"{OUT}/list.txt"
-    open(lst, "w").write("".join(f"file '{OUT}/{n}.mp4'\n" for n, _, _ in SCENES))
-    sfx(f"{OUT}/sfx.wav")
-    silent, final = f"{OUT}/silent.tmp.mp4", f"{OUT}/MIRROR_{brief['date']}.mp4"
-    subprocess.check_call(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", silent])
-    subprocess.check_call(["ffmpeg", "-y", "-loglevel", "error", "-i", silent, "-i", f"{OUT}/sfx.wav", "-map", "0:v",
-        "-map", "1:a", "-af", "highpass=f=120,lowpass=f=4500,loudnorm=I=-22:TP=-2:LRA=9", "-ar", "44100", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-shortest", final + ".tmp.mp4"])
-    os.replace(final + ".tmp.mp4", final)
-    print("picked Q%d (%s) -> %s" % (Q["number"], Q["difficulty"], final))
+    main()
